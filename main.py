@@ -472,30 +472,3 @@ def admin_dashboard_view(request: Request):
         "teachers": teachers,
         "students": students
     })
-
-@app.post("/login")
-def login_handler(request: Request, username: str = Form(...), password: str = Form(...)):
-    conn = database.get_db()
-    try:
-        user = authenticate_user(conn, username, password)
-    finally:
-        conn.close()
-
-    if not user:
-        return templates.TemplateResponse("login.html", {
-            "request": request,
-            "error": "اسم المستخدم أو كلمة المرور غير صحيحة"
-        })
-
-    # إجبار التوجيه القاطع للأدمن والمديرة
-    if user["username"] == "nour_admin" or user["role"] == "admin":
-        dest = "/admin/dashboard"
-    elif user["role"] == "teacher":
-        dest = "/teacher/dashboard"
-    else:
-        dest = "/student/dashboard"
-
-    response = RedirectResponse(url=dest, status_code=303)
-    set_signed_cookie(response, "user_id", user["id"])
-    response.delete_cookie(key="reviewer_admin", path="/")
-    return response
