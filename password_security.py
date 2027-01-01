@@ -1,11 +1,23 @@
 """Versioned password hashes using only Python's standard library."""
 
+import functools
 import hashlib
 import hmac
 import secrets
 
 PREFIX = "pbkdf2_sha256$"
 ITERATIONS = 600_000
+
+
+@functools.lru_cache(maxsize=1)
+def _dummy_hash():
+    """A throwaway hash verified against when no real hash is available.
+
+    Spending one verification on a rejected login keeps the answer time the same
+    whether or not the username exists, so the response cannot be used to tell
+    accounts apart. Built lazily so importing the module stays cheap.
+    """
+    return hash_password(secrets.token_hex(16))
 
 
 def hash_password(password):
@@ -39,11 +51,15 @@ def authenticate_user(conn, username, password):
     password = password.strip()
     user = conn.execute("SELECT * FROM users WHERE username = ?", (username.strip(),)).fetchone()
     if user is None:
+        # Same cost as a real rejection: an unknown username must not answer faster.
+        verify_password(password, _dummy_hash())
         return None
     stored = user["password"]
     if stored.startswith(PREFIX):
         return user if verify_password(password, stored) else None
     if not hmac.compare_digest(password.encode("utf-8"), stored.encode("utf-8")):
+        # A legacy row that rejects must cost what a hashed row's rejection costs.
+        verify_password(password, _dummy_hash())
         return None
     # Guard against overwriting a concurrent password change.
     updated = conn.execute(

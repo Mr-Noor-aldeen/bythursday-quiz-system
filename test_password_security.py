@@ -4,10 +4,10 @@ import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 import database
 import main
+import password_security
 from password_security import PREFIX, authenticate_user, hash_password, verify_password
 
 
@@ -52,7 +52,7 @@ def test_malformed_hashes_fail_closed(stored):
     assert not verify_password("test", stored)
 
 
-def test_both_login_handlers_use_hashes(auth_db):
+def test_login_route_uses_hashes(auth_db):
     add_user(auth_db, "new_user", hash_password("new-password"))
     with TestClient(main.app) as client:
         good = client.post("/login", data={"username": "new_user", "password": "new-password"}, follow_redirects=False)
@@ -62,11 +62,13 @@ def test_both_login_handlers_use_hashes(auth_db):
         bad = client.post("/login", data={"username": "new_user", "password": "wrong"})
         assert bad.status_code == 400
         assert "user_id" not in bad.cookies
-    # There are two pre-existing POST /login routes; exercise the later one too.
-    request = Request({"type": "http", "method": "POST", "path": "/login", "headers": []})
-    response = main.login_handler(request, "new_user", "new-password")
-    assert response.status_code == 303
-    assert response.headers["location"] == "/student/dashboard"
+
+
+def test_only_one_login_route_is_registered():
+    routes = [r for r in main.app.routes if getattr(r, "path", "") == "/login"]
+    methods = [getattr(r, "methods", set()) or set() for r in routes]
+    assert sum(1 for m in methods if "POST" in m) == 1
+    assert sum(1 for m in methods if "GET" in m) == 1
 
 
 def test_legacy_login_upgrades_only_after_success(auth_db):
@@ -124,10 +126,40 @@ def test_fresh_seed_admin_and_all_roles(auth_db):
     conn.close()
 
 
-def test_later_login_handler_upgrades_legacy(auth_db):
+def test_login_route_upgrades_legacy_teacher(auth_db):
     add_user(auth_db, "legacy_teacher", "legacy-password", "teacher")
-    request = Request({"type": "http", "method": "POST", "path": "/login", "headers": []})
-    response = main.login_handler(request, "legacy_teacher", "legacy-password")
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/login",
+            data={"username": "legacy_teacher", "password": "legacy-password"},
+            follow_redirects=False,
+        )
     assert response.status_code == 303
     assert response.headers["location"] == "/teacher/dashboard"
     assert verify_password("legacy-password", stored_password(auth_db, "legacy_teacher"))
+
+
+def test_every_rejection_spends_a_password_verification(auth_db, monkeypatch):
+    """A rejected login costs the same work whether or not the username exists."""
+    add_user(auth_db, "legacy_timing", "plain-timing")
+    calls = []
+    real_pbkdf2 = password_security.hashlib.pbkdf2_hmac
+
+    def counting_pbkdf2(*args, **kwargs):
+        calls.append(1)
+        return real_pbkdf2(*args, **kwargs)
+
+    monkeypatch.setattr(password_security.hashlib, "pbkdf2_hmac", counting_pbkdf2)
+    conn = database.get_db()
+    try:
+        calls.clear()
+        assert authenticate_user(conn, "no_such_user", "whatever") is None
+        assert calls, "unknown username answered without a password verification"
+        calls.clear()
+        assert authenticate_user(conn, "legacy_timing", "wrong-password") is None
+        assert calls, "legacy rejection answered without a password verification"
+        calls.clear()
+        assert authenticate_user(conn, "legacy_timing", "plain-timing") is not None
+        assert calls, "legacy upgrade stored a hash without hashing"
+    finally:
+        conn.close()
